@@ -26,7 +26,15 @@ namespace Soenneker.Pinecone.Runners.OpenApiClient.Utils;
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private const string _pineconeApiGitUrl = "https://github.com/pinecone-io/pinecone-api";
+
+    private static readonly Action<ILogger, string, Exception?> _converting =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Converting Pinecone OpenAPI YAML to JSON: {FilePath}");
 
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IGitUtil _gitUtil;
@@ -90,28 +98,37 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "PineconeOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken).NoSync();
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken).NoSync();
     }
 
     private async ValueTask<string> GetLatestSpecDirectory(string repositoryDirectory, CancellationToken cancellationToken)
     {
         List<string> allDirectories = await _directoryUtil.GetAllDirectories(repositoryDirectory, cancellationToken).NoSync();
-        string[] directories = allDirectories.Where(IsVersionDirectory).OrderByDescending(Path.GetFileName, StringComparer.Ordinal).ToArray();
-
-        if (directories.Length == 0)
-            throw new InvalidOperationException($"No Pinecone OpenAPI version directories were found in '{repositoryDirectory}'.");
-
-        return directories[0];
+        return SelectLatestDirectory(allDirectories)
+            ?? throw new InvalidOperationException($"No Pinecone OpenAPI version directories were found in '{repositoryDirectory}'.");
     }
 
-    private static bool IsVersionDirectory(string directoryPath)
+    private static string? SelectLatestDirectory(List<string> directories)
     {
-        string? name = Path.GetFileName(directoryPath);
+        string? latest = null;
+        ReadOnlySpan<char> best = default;
+        foreach (string directory in directories)
+        {
+            ReadOnlySpan<char> name = Path.GetFileName(directory.AsSpan());
+            if (name.Length != 7 || name[4] != '-' || name.SequenceCompareTo(best) <= 0)
+                continue;
 
-        return name is { Length: 7 } && char.IsDigit(name[0]) && char.IsDigit(name[1]) && char.IsDigit(name[2]) && char.IsDigit(name[3]) && name[4] == '-' &&
-               char.IsDigit(name[5]) && char.IsDigit(name[6]);
+            if (char.IsDigit(name[0]) && char.IsDigit(name[1]) && char.IsDigit(name[2]) && char.IsDigit(name[3]) &&
+                char.IsDigit(name[5]) && char.IsDigit(name[6]))
+            {
+                best = name;
+                latest = directory;
+            }
+        }
+
+        return latest;
     }
 
     private async ValueTask<string> ConvertOasYamlFilesToJson(string sourceDirectory, CancellationToken cancellationToken)
@@ -129,11 +146,10 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            string fileName = Path.GetFileNameWithoutExtension(filePath);
-            string targetJsonPath = Path.Combine(jsonDirectory, Path.ChangeExtension(fileName, ".json"));
+            ReadOnlySpan<char> fileName = Path.GetFileName(filePath.AsSpan());
+            string targetJsonPath = Path.Join(jsonDirectory, string.Concat(fileName[..^".oas.yaml".Length], ".json"));
 
-            if (_logger.IsEnabled(LogLevel.Information))
-                _logger.LogInformation("Converting Pinecone OpenAPI YAML to JSON: {FilePath}", filePath);
+            _converting(_logger, filePath, null);
             await _yamlUtil.SaveAsJson(filePath, targetJsonPath, true, cancellationToken).NoSync();
         }
 
@@ -165,8 +181,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -187,8 +202,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -203,13 +217,11 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         }
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
-
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
         {
